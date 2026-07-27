@@ -65,9 +65,13 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Backend constants
 # ---------------------------------------------------------------------------
+# App version — the single source of truth.  Keep in step with the release tag
+# (see CHANGELOG.md); it's also sent in the API User-Agent below.
+__version__ = "1.2.0"
+
 API        = "https://api.inaturalist.org/v1"
 WEB        = "https://www.inaturalist.org"
-USER_AGENT = ("inat-voucher-sync/1.0 "
+USER_AGENT = (f"inat-voucher-sync/{__version__} "
               "(+https://github.com/bthorson1029/inat-voucher-sync)")
 
 # ---------------------------------------------------------------------------

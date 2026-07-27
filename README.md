@@ -15,10 +15,11 @@ Note: You must have the photo that contains the specimen and voucher as the **la
 
 The easiest way to run it: grab **`VoucherSync.exe`** from the
 [Releases page](../../releases) and double-click it. No Python, no installs —
-OCR is built in. (Windows may show a SmartScreen "unknown publisher" warning
-the first time; choose **More info → Run anyway**.)
+OCR and barcode reading are built in. (Windows may show a SmartScreen "unknown
+publisher" warning the first time; choose **More info → Run anyway**.)
 
-Prefer to run from source, or on macOS/Linux? See [Usage](#usage) below.
+Prefer to run from source, or on macOS/Linux? See [Usage](#usage) below. For
+what changed between releases, see [CHANGELOG.md](CHANGELOG.md).
 
 ## How it works
 
@@ -228,9 +229,10 @@ barcode reader (`pyzbar` + its native library) so the app works with no install.
 - **Automatically (recommended):** the
   [`Build Windows executable`](.github/workflows/build-windows.yml) GitHub
   Actions workflow builds it on a clean Windows runner. Run it manually from
-  the **Actions** tab to download the exe as a build artifact, or push a tag
-  (`git tag v1.0.0 && git push --tags`) to build it **and** attach it to the
-  matching GitHub Release.
+  the **Actions** tab to download the exe as a build artifact, or push a
+  version tag (`git tag v1.2.0 && git push --tags`) to build it **and** attach
+  it to the matching GitHub Release. Keep the tag in step with `__version__` in
+  `inat_voucher_sync.py` and the top entry in [CHANGELOG.md](CHANGELOG.md).
 - **Locally on Windows:**
 
   ```bash
