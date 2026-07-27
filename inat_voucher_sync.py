@@ -67,7 +67,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # App version — the single source of truth.  Keep in step with the release tag
 # (see CHANGELOG.md); it's also sent in the API User-Agent below.
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 API        = "https://api.inaturalist.org/v1"
 WEB        = "https://www.inaturalist.org"
@@ -1801,6 +1801,86 @@ ROW_COLOR = {
 }
 
 
+class ScrollFrame(tk.Frame):
+    """A vertically scrollable container so the window's content stays reachable
+    on short screens (e.g. a laptop at full height, where the config section
+    alone would otherwise push the preview queue and run log off the bottom).
+
+    Put content into `.body`.  A canvas hosts that inner frame; the vertical
+    scrollbar appears only when the content is taller than the viewport, and the
+    inner frame's width tracks the canvas so cards fill the width (the layout
+    stays responsive rather than fixed-width).  The mouse wheel scrolls the page
+    while the pointer is over it, but yields to a nested widget that scrolls
+    itself — the preview Treeview and the run-log text — so those keep working.
+    """
+
+    def __init__(self, parent, bg):
+        super().__init__(parent, bg=bg)
+        self._canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
+        self._vsb = ttk.Scrollbar(self, orient="vertical",
+                                  command=self._canvas.yview,
+                                  style="Vertical.TScrollbar")
+        self._canvas.configure(yscrollcommand=self._on_yscroll)
+        self._canvas.pack(side="left", fill="both", expand=True)
+        # The scrollbar is packed on demand (see _sync_scrollbar).
+
+        self.body = tk.Frame(self._canvas, bg=bg)
+        self._window = self._canvas.create_window(
+            (0, 0), window=self.body, anchor="nw")
+
+        self.body.bind("<Configure>", self._on_body_config)
+        self._canvas.bind("<Configure>", self._on_canvas_config)
+        # One global wheel binding; the handler scopes itself to this page.
+        self._canvas.bind_all("<MouseWheel>", self._on_wheel)   # Windows / macOS
+        self._canvas.bind_all("<Button-4>", self._on_wheel)     # Linux (up)
+        self._canvas.bind_all("<Button-5>", self._on_wheel)     # Linux (down)
+
+    def _on_body_config(self, _evt):
+        self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+        self._sync_scrollbar()
+
+    def _on_canvas_config(self, evt):
+        # Keep the inner frame as wide as the viewport so content fills it.
+        self._canvas.itemconfigure(self._window, width=evt.width)
+        self._sync_scrollbar()
+
+    def _on_yscroll(self, lo, hi):
+        self._vsb.set(lo, hi)
+        self._sync_scrollbar()
+
+    def _sync_scrollbar(self):
+        """Show the scrollbar only when the content overflows the viewport."""
+        lo, hi = self._canvas.yview()
+        overflowing = not (lo <= 0.0 and hi >= 1.0)
+        mapped = self._vsb.winfo_ismapped()
+        if overflowing and not mapped:
+            self._vsb.pack(side="right", fill="y")
+        elif not overflowing and mapped:
+            self._vsb.pack_forget()
+
+    def _on_wheel(self, evt):
+        # Scroll the page only when the pointer is over it, and never when it's
+        # over a widget that scrolls itself (the queue tree or the log text).
+        w = self.winfo_containing(evt.x_root, evt.y_root)
+        over_page = False
+        node = w
+        while node is not None:
+            if isinstance(node, (ttk.Treeview, tk.Text, tk.Listbox)):
+                return
+            if node is self.body:
+                over_page = True
+            node = getattr(node, "master", None)
+        if not over_page:
+            return
+        if evt.num == 4:
+            step = -1
+        elif evt.num == 5:
+            step = 1
+        else:
+            step = -1 if evt.delta > 0 else 1
+        self._canvas.yview_scroll(step, "units")
+
+
 # ---------------------------------------------------------------------------
 # Main window
 # ---------------------------------------------------------------------------
@@ -1809,7 +1889,9 @@ class VoucherSyncApp(tk.Tk):
         super().__init__()
         self.title("iNaturalist Voucher Sync")
         self.geometry("1220x900")
-        self.minsize(1000, 720)
+        # Height can go well below the content's natural height — the body
+        # scrolls (ScrollFrame), so the window stays usable on short screens.
+        self.minsize(1000, 560)
         self.configure(bg=COL["card_bg"])
 
         _init_fonts(self)
@@ -1880,7 +1962,12 @@ class VoucherSyncApp(tk.Tk):
     def _build_ui(self):
         self._build_header()
 
-        body = tk.Frame(self, bg=COL["card_bg"])
+        # Everything below the header lives in a vertical scroller so the
+        # preview queue and run log stay reachable on short (laptop) screens.
+        self._scroller = ScrollFrame(self, bg=COL["card_bg"])
+        self._scroller.pack(fill="both", expand=True)
+
+        body = tk.Frame(self._scroller.body, bg=COL["card_bg"])
         body.pack(fill="both", expand=True, padx=24, pady=(18, 22))
 
         self._build_config(body)
@@ -2458,8 +2545,12 @@ class VoucherSyncApp(tk.Tk):
     def _build_tree(self, parent):
         cols = ("obs_id", "taxon", "uploaded", "detected",
                 "current", "action", "reason")
+        # Fixed visible height: inside the page scroller the tree no longer
+        # stretches to fill, so give it a sensible row count (it keeps its own
+        # scrollbar for longer queues).
         self._tree = ttk.Treeview(parent, columns=cols, show="headings",
-                                  selectmode="browse", style="Queue.Treeview")
+                                  selectmode="browse", style="Queue.Treeview",
+                                  height=16)
         headings = {
             "obs_id":   "OBS ID",
             "taxon":    "TAXON",
