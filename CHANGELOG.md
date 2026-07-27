@@ -4,6 +4,16 @@ All notable changes to iNaturalist Voucher Sync are recorded here. Versions
 follow the `vMAJOR.MINOR.PATCH` tags on the repository; pushing a `v*` tag
 builds `VoucherSync.exe` and attaches it to the matching GitHub Release.
 
+## [1.2.1] - 2026-07-27
+
+### Fixed
+- The window's content is now vertically scrollable, so the preview queue and
+  run log stay reachable on short (laptop) screens where the configuration
+  section previously pushed them off the bottom. A scrollbar appears only when
+  the content overflows; the mouse wheel scrolls the page but yields to the
+  preview table and run-log text. The minimum window height was lowered so the
+  window can shrink and rely on scrolling.
+
 ## [1.2.0] - 2026-07-27
 
 ### Added
