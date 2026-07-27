@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to iNaturalist Voucher Sync are recorded here. Versions
+follow the `vMAJOR.MINOR.PATCH` tags on the repository; pushing a `v*` tag
+builds `VoucherSync.exe` and attaches it to the matching GitHub Release.
+
+## [1.2.0] - 2026-07-27
+
+### Added
+- **1D barcode reading.** The app now decodes a linear barcode (Code 128/39/93,
+  EAN/UPC, and related symbologies) from an observation's last photo — e.g. the
+  printed label on a specimen tube such as a CryoKing cryovial — in addition to
+  the existing QR and OCR paths. Like a QR, a barcode is a hard decode, so its
+  value is treated as confirmed (green), not the blue "review" an OCR guess
+  gets. Decoding uses ZBar (`pyzbar`) with a coherence-ranked, multi-scale tiled
+  search so a small, angled barcode on a curved, shiny tube in leaf litter still
+  reads. Verified against real field observations.
+- New `raw_barcode` column in the CSV export and a `[barcode]` tag in the run
+  log, so a value's origin (QR / barcode / OCR) is always clear.
+
+### Changed
+- `pyzbar` is now a required dependency (the app still runs without it, falling
+  back to QR + OCR) and is bundled into the Windows executable.
+- `decode_qr`'s ZBar pass is scoped to QR symbologies so a 1D barcode in the
+  same frame is attributed to the barcode reader, not mislabeled as a QR.
+
+## [1.1.0] - 2026-07-02
+
+### Added
+- **Browser sign-in** ("Sign in with iNaturalist") via OAuth2 Authorization Code
+  with PKCE over a localhost redirect, with silent token refresh on each launch
+  so you normally sign in only once. A signed-in banner shows your login and
+  auto-fills the username; a **Sign out** link forgets the saved session.
+
+### Changed
+- Voucher Matching and date-filter UX improvements: a pop-up calendar date
+  picker, a live pattern hint, an API-token page link (replacing token
+  file-load), inset connection inputs, and a last-photo reminder.
+
+## [1.0.1] - 2026-06-17
+
+### Changed
+- Widened the **Prefix-Number** voucher format to an alphanumeric prefix plus a
+  5-digit suffix, while still requiring at least one letter in the prefix.
+
+## [1.0.0] - 2026-06-17
+
+### Added
+- Initial release: fetch iNaturalist observations, decode a QR code (with an OCR
+  fallback) from each observation's last photo, match it against a configurable
+  voucher pattern, preview a color-coded queue of update/skip/flag actions, and
+  apply the updates or export the queue to CSV. Includes a voucher-format picker,
+  cached label detection, and a standalone Windows executable.
