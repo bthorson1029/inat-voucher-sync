@@ -2,7 +2,8 @@
 """
 inat_voucher_sync.py
 
-Self-contained desktop GUI for syncing QR-decoded voucher IDs to iNaturalist
+Self-contained desktop GUI for syncing voucher IDs — read from a QR code, a 1D
+barcode (e.g. a printed specimen-tube label), or printed text — to iNaturalist
 observation fields.  All backend logic is embedded — no other project files
 are required.
 
@@ -154,7 +155,7 @@ DEFAULT_VOUCHER_FORMAT = VOUCHER_FORMATS[0][0]
 VOUCHER_FORMAT_EXAMPLES = {
     "Prefix-Number": "BT-001, AB12-34567",
     "Numbers only":  "00421, 123456",
-    "Alphanumeric":  "AB12, 4F9X, X7Y9Z2",
+    "Alphanumeric":  "AB12, X7Y9Z2, 10638747MB",
 }
 
 UPDATE = "update"
@@ -620,15 +621,19 @@ def decode_qr(img, cache):
         pass
 
     try:
-        from pyzbar.pyzbar import decode as zbar_decode
+        from pyzbar.pyzbar import decode as zbar_decode, ZBarSymbol
+        # Restrict ZBar to QR here so a 1D barcode in the same photo is left to
+        # decode_barcode (which records it as a barcode, not a QR).  Without the
+        # filter ZBar would decode a linear barcode too and mislabel its origin.
+        qr_only = [ZBarSymbol.QRCODE]
         for variant in _image_variants(img):
-            for res in zbar_decode(variant):
+            for res in zbar_decode(variant, symbols=qr_only):
                 if res.data:
                     return res.data.decode("utf-8", "replace"), None
         # pyzbar on the label crops too.
         try:
             for crop in _get_candidates(img, cache):
-                for res in zbar_decode(crop):
+                for res in zbar_decode(crop, symbols=qr_only):
                     if res.data:
                         return res.data.decode("utf-8", "replace"), None
         except Exception:
@@ -637,6 +642,182 @@ def decode_qr(img, cache):
         pass
 
     return None, "no_qr_detected"
+
+
+# 1D linear symbologies handled by decode_barcode().  QR/DataMatrix are 2D and
+# stay with decode_qr, so restricting ZBar to these keeps a QR in the same frame
+# from being claimed here and skips 2D work on the barcode pass.
+_BARCODE_SYMBOLS = (
+    "CODE128", "CODE39", "CODE93", "CODABAR",
+    "EAN13", "EAN8", "UPCA", "UPCE",
+    "I25", "DATABAR", "DATABAR_EXP",
+)
+
+
+def _barcode_tile_coherence(tile):
+    """Mean structure-tensor coherence, gradient-energy weighted: high when a
+    tile's edges share one dominant orientation — the signature of parallel
+    barcode bars — and low for the isotropic texture of leaf litter, moss, or
+    bark.  Used to try the most barcode-like tiles first so a real barcode is
+    usually decoded within the first tile or two.
+    """
+    import cv2
+    import numpy as np
+    g  = cv2.GaussianBlur(tile, (3, 3), 0).astype(np.float32)
+    gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+    jxx = cv2.boxFilter(gx * gx, -1, (15, 15))
+    jyy = cv2.boxFilter(gy * gy, -1, (15, 15))
+    jxy = cv2.boxFilter(gx * gy, -1, (15, 15))
+    num = np.sqrt((jxx - jyy) ** 2 + 4.0 * jxy * jxy)
+    den = jxx + jyy + 1e-6
+    return float(num.sum() / den.sum())
+
+
+def _barcode_tiled_scan(gray, scan, scales=(0.5, 0.33), overlap=0.4,
+                        long_target=1100, angle_step=10, tiles_per_scale=6):
+    """Fallback barcode search for a small, angled barcode on a cluttered field
+    background, where whole-frame decoding and the bright-rectangle label
+    detector both miss it (a tube barcode is a thin diagonal strip on a curved,
+    shiny surface, and a global threshold drowns its bars in the background).
+
+    For each window size in `scales` (as a fraction of the shorter image side),
+    it slides overlapping windows, ranks them by orientation coherence
+    (`_barcode_tile_coherence`), and for the most barcode-like tiles upscales the
+    window so its side reaches `long_target` and rotates through 0–90° applying a
+    *local* Otsu threshold before handing each to `scan(image) -> (text, sym)`.
+    Two window sizes matter because a tube fills anywhere from a third to most of
+    the frame; a tighter window on a distant tube upscales its bars enough to
+    decode.  A local threshold is what isolates the bars once a window is centred
+    on the label.
+
+    Rotations span only 0–90° because ZBar reads both horizontal and vertical
+    bars, so that range covers every bar orientation; the 10° step stays inside
+    ZBar's angular tolerance for a degraded field barcode (a coarser step skips
+    readable-but-narrow angle windows).  Bounded work: at most
+    `len(scales) * tiles_per_scale` tiles × one 0–90° sweep.  Returns
+    (text, symbology) or (None, None).
+    """
+    import cv2
+    import numpy as np
+    h, w = gray.shape[:2]
+    short = min(h, w)
+    for frac in scales:
+        win = int(short * frac)
+        if win < 40:
+            continue
+        step = max(1, int(win * (1.0 - overlap)))
+        xs = sorted({max(0, x) for x in
+                     list(range(0, max(1, w - win) + 1, step)) + [w - win]})
+        ys = sorted({max(0, y) for y in
+                     list(range(0, max(1, h - win) + 1, step)) + [h - win]})
+
+        tiles = []
+        for y in ys:
+            for x in xs:
+                tile = gray[y:y + win, x:x + win]
+                if tile.size:
+                    tiles.append((_barcode_tile_coherence(tile), tile))
+        tiles.sort(key=lambda t: -t[0])
+
+        scale = max(1.0, long_target / win)
+        for _coh, tile in tiles[:tiles_per_scale]:
+            big = cv2.resize(tile, None, fx=scale, fy=scale,
+                             interpolation=cv2.INTER_CUBIC)
+            bh, bw = big.shape[:2]
+            center = (bw / 2.0, bh / 2.0)
+            canvas = int(np.hypot(bh, bw))
+            for ang in range(0, 90, angle_step):
+                if ang == 0:
+                    rot = big
+                else:
+                    mat = cv2.getRotationMatrix2D(center, ang, 1.0)
+                    rot = cv2.warpAffine(big, mat, (canvas, canvas),
+                                         borderValue=255)
+                _, otsu = cv2.threshold(rot, 0, 255,
+                                        cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                text, sym = scan(otsu)
+                if text:
+                    return text, sym
+    return None, None
+
+
+def decode_barcode(img, cache):
+    """Decode a 1D linear barcode (Code 128/39/93, EAN/UPC, …) from a field
+    photo using ZBar (pyzbar) — e.g. the printed label on a specimen tube.
+
+    Mirrors decode_qr: it reuses the shared per-observation `cache` so detection
+    work isn't repeated.  Three passes, cheapest first:
+      1. the full frame (grayscale / upscaled variants ZBar likes);
+      2. the ranked, deskewed, upscaled label crops (each also tried rotated
+         90° for a barcode running along a tube's long axis);
+      3. a coherence-ranked tiled fallback (`_barcode_tiled_scan`) for a small,
+         diagonal barcode on a busy background that the first two passes miss.
+
+    Returns (text, symbology, error).  On a clean decode `error` is None; when
+    pyzbar isn't installed it returns "pyzbar_not_installed" so the caller can
+    fall through to OCR and the app keeps working without the dependency.
+    """
+    try:
+        from pyzbar.pyzbar import decode as zbar_decode, ZBarSymbol
+    except ImportError:
+        return None, None, "pyzbar_not_installed"
+    import cv2
+
+    # Map our symbology names to ZBarSymbol enums, ignoring any this build of
+    # ZBar doesn't expose, so the filter degrades gracefully across versions.
+    wanted = [getattr(ZBarSymbol, name) for name in _BARCODE_SYMBOLS
+              if hasattr(ZBarSymbol, name)]
+
+    def _scan(image):
+        try:
+            results = zbar_decode(image, symbols=wanted or None)
+        except Exception:
+            return None, None
+        for res in results:
+            if res.data:
+                return res.data.decode("utf-8", "replace"), res.type
+        return None, None
+
+    gray = cache.get("gray")
+    if gray is None:
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        cache["gray"] = gray
+
+    # Full frame first — grayscale is what ZBar likes.  No upscaling here: a
+    # barcode big enough to read whole-frame reads without it, and running ZBar
+    # on a 2× copy of a multi-megapixel original is slow for little gain — the
+    # tiled pass below handles small barcodes far better.
+    for variant in (gray,
+                    cv2.threshold(gray, 0, 255,
+                                  cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]):
+        text, sym = _scan(variant)
+        if text:
+            return text, sym, None
+
+    # Then the deskewed, upscaled label crops — far more decodable for a small
+    # or angled label in a wide field photo.
+    try:
+        for crop in _get_candidates(img, cache):
+            for variant in (crop, cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)):
+                text, sym = _scan(variant)
+                if text:
+                    return text, sym, None
+    except Exception:
+        pass
+
+    # Last resort: coherence-ranked tiled scan.  A tube barcode is a thin
+    # diagonal strip on a curved, shiny surface in leaf litter — too elongated
+    # for the label detector's aspect filter and too small for a whole-frame
+    # global threshold, but decodable once a window isolates it.
+    try:
+        text, sym = _barcode_tiled_scan(gray, _scan)
+        if text:
+            return text, sym, None
+    except Exception:
+        pass
+
+    return None, None, "no_barcode_detected"
 
 
 def extract_voucher(text, voucher_re):
@@ -1022,6 +1203,7 @@ def build_row(client, obs, field_id, voucher_re, allow_overwrite,
         "reason":           "",
         "ofv_id":           None,
         "raw_qr":           None,
+        "raw_barcode":      None,   # populated when a 1D barcode is decoded
         "raw_ocr":          None,   # populated when OCR fallback runs
     }
 
@@ -1049,10 +1231,21 @@ def build_row(client, obs, field_id, voucher_re, allow_overwrite,
     # Per-observation cache: label-region detection is computed at most once
     # and reused across the QR second pass and the OCR fallback.
     cache = {}
-    text, qr_err = decode_qr(img, cache)
+    text, dec_err = decode_qr(img, cache)
+    source = "qr"
 
-    if qr_err:
-        # QR failed — try OCR if enabled, otherwise flag.
+    # No QR?  Try a 1D barcode (e.g. the printed label on a specimen tube)
+    # before OCR.  Like a QR, ZBar produces a hard decode, so a hit is a
+    # confirmed read (green), not the blue "review" an OCR guess gets.
+    if dec_err:
+        btext, _bsym, bc_err = decode_barcode(img, cache)
+        if not bc_err:
+            text, dec_err, source = btext, None, "barcode"
+        else:
+            dec_err = "no_qr_or_barcode_detected"
+
+    if dec_err:
+        # Neither QR nor barcode decoded — try OCR if enabled, otherwise flag.
         if use_ocr:
             voucher, raw_ocr, ocr_err = ocr_fallback(
                 img, cache, voucher_re, ocr_engine, tesseract_cmd)
@@ -1069,16 +1262,21 @@ def build_row(client, obs, field_id, voucher_re, allow_overwrite,
                     row["action"], row["reason"] = FLAG, "ocr_value_conflict"
             else:
                 row["action"] = FLAG
-                row["reason"] = ocr_err or qr_err
+                row["reason"] = ocr_err or dec_err
         else:
-            row["action"], row["reason"] = FLAG, qr_err
+            row["action"], row["reason"] = FLAG, dec_err
         return row
 
-    # QR succeeded.
-    row["raw_qr"] = text
+    # A QR or 1D barcode decoded — both are hard, confirmed reads.
+    if source == "barcode":
+        row["raw_barcode"] = text
+    else:
+        row["raw_qr"] = text
     voucher = extract_voucher(text, voucher_re)
     if not voucher:
-        row["action"], row["reason"] = FLAG, "unexpected_qr_data"
+        row["action"], row["reason"] = FLAG, (
+            "unexpected_barcode_data" if source == "barcode"
+            else "unexpected_qr_data")
         return row
     row["detected_voucher"] = voucher
 
@@ -1098,7 +1296,8 @@ def build_row(client, obs, field_id, voucher_re, allow_overwrite,
 # ---------------------------------------------------------------------------
 def export_csv(rows, path):
     cols = ["observation_id", "url", "taxon", "upload_date", "detected_voucher",
-            "field_state", "current_value", "action", "reason", "raw_qr", "raw_ocr"]
+            "field_state", "current_value", "action", "reason",
+            "raw_qr", "raw_barcode", "raw_ocr"]
     with open(path, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
         writer.writeheader()
@@ -3000,19 +3199,25 @@ class VoucherSyncApp(tk.Tk):
                             "detected_voucher": None, "current_value": None,
                             "field_state": "empty", "action": FLAG,
                             "reason": f"scan_error: {exc}",
-                            "ofv_id": None, "raw_qr": None, "raw_ocr": None,
+                            "ofv_id": None, "raw_qr": None,
+                            "raw_barcode": None, "raw_ocr": None,
                         }
                     rows[idx] = row
                     done += 1
                     q.put({"kind": "progress", "value": done, "total": total})
                     q.put({"kind": "row", "row": row})
-                    ocr_note = " [OCR]" if "ocr" in row.get("reason", "") else ""
+                    if "ocr" in row.get("reason", ""):
+                        src_note = " [OCR]"
+                    elif row.get("raw_barcode"):
+                        src_note = " [barcode]"
+                    else:
+                        src_note = ""
                     q.put({
                         "kind": "log",
                         "text": (
                             f"  [{done:>3}/{total}]  #{obs.get('id')}  "
                             f"{row['taxon'][:36]}  ->  "
-                            f"{row['action'].upper()} ({row['reason']}){ocr_note}"
+                            f"{row['action'].upper()} ({row['reason']}){src_note}"
                             + (f"  |  {row['detected_voucher']}"
                                if row["detected_voucher"] else "")
                         ),

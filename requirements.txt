@@ -14,7 +14,14 @@ opencv-python-headless
 # Bundled OCR fallback engine (pip-only, no system binary). On by default.
 rapidocr-onnxruntime
 
+# 1D barcode reader (ZBar). Decodes the linear barcode on a printed
+# specimen-tube label (Code 128/39/93, EAN/UPC, …); also a secondary QR
+# decoder. The Windows/macOS wheels bundle the native ZBar library, so pip is
+# all that's needed there; on Linux install the system lib too:
+#     sudo apt-get install libzbar0
+# If pyzbar is absent the app still runs — it just falls back to QR + OCR.
+pyzbar
+
 # --- Optional extras (not required) ---
-# pyzbar          # secondary QR decoder for extra robustness
 # pytesseract     # only if you switch the OCR engine to Tesseract in the GUI
 #                 # (also needs the Tesseract program installed separately)

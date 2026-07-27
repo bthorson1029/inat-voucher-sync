@@ -7,19 +7,20 @@ Build locally:
     pyinstaller --noconfirm inat_voucher_sync.spec
 
 Produces a single windowed executable at dist/VoucherSync.exe with the OCR
-engine (RapidOCR + its ONNX models and the onnxruntime native libraries)
-bundled — so end users need no Python, no pip, and no Tesseract.
+engine (RapidOCR + its ONNX models and the onnxruntime native libraries) and
+the ZBar barcode reader bundled — so end users need no Python, no pip, and no
+Tesseract.
 """
 from PyInstaller.utils.hooks import collect_all
 
 datas, binaries, hiddenimports = [], [], []
 
-# Bundle the OCR engine, its ONNX model/config data files, and the onnxruntime
-# native runtime so OCR works offline with no install step. collect_all pulls
-# data + binaries + submodules for each package (the lazy `from
-# rapidocr_onnxruntime import RapidOCR` inside the app wouldn't be enough on
-# its own to drag in the model files).
-for pkg in ("rapidocr_onnxruntime", "onnxruntime"):
+# Bundle, for each package, its data files + native binaries + submodules so
+# the app works offline with no install step. collect_all is needed because the
+# app imports these lazily (e.g. `from rapidocr_onnxruntime import RapidOCR`,
+# `from pyzbar.pyzbar import decode`), which on its own wouldn't drag in the
+# ONNX model files or ZBar's native library (libzbar-64.dll + libiconv).
+for pkg in ("rapidocr_onnxruntime", "onnxruntime", "pyzbar"):
     pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
     datas += pkg_datas
     binaries += pkg_binaries

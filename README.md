@@ -3,10 +3,11 @@
 A self-contained desktop GUI for syncing physical voucher IDs to
 [iNaturalist](https://www.inaturalist.org) observation fields.
 
-If you photograph a printed label (with a QR code and/or printed ID) alongside
-each specimen, this tool reads the voucher ID straight out of your observation
-photos and writes it into a custom observation field — so you never have to type
-voucher numbers in by hand. 
+If you photograph a labelled voucher alongside each specimen — a QR code, a 1D
+barcode (like the printed label on a specimen tube), or just a printed ID — this
+tool reads the voucher ID straight out of your observation photos and writes it
+into a custom observation field — so you never have to type voucher numbers in
+by hand. 
 
 Note: You must have the photo that contains the specimen and voucher as the **last** image in your observation.
 
@@ -27,18 +28,24 @@ Prefer to run from source, or on macOS/Linux? See [Usage](#usage) below.
    - First it tries to **decode a QR code** (OpenCV `QRCodeDetector`, with
      `pyzbar` as a secondary decoder). The label is located, deskewed, and
      upscaled before decoding so angled field shots still work.
-   - If no QR is found, an **OCR fallback** reads the printed ID off the label.
-     It's **on by default** (QR codes aren't always angled to decode) and uses
-     a bundled engine that needs no separate install. OCR-derived values are
-     flagged blue for review, since OCR is less certain than a QR read.
+   - If no QR is found, it tries to **decode a 1D barcode** — the linear
+     barcode printed on a specimen-tube label (Code 128/39/93, EAN/UPC, and
+     related symbologies), read with ZBar (`pyzbar`). It runs over the same
+     deskewed, upscaled label crops, so a barcode running along the length of a
+     tube still decodes. A barcode is a **hard decode**, so — like a QR — its
+     value is treated as confirmed (green), not flagged for review.
+   - If neither a QR nor a barcode is found, an **OCR fallback** reads the
+     printed ID off the label. It's **on by default** and uses a bundled engine
+     that needs no separate install. OCR-derived values are flagged blue for
+     review, since OCR is less certain than a scanned code.
 3. **Match** the decoded text against a voucher pattern (regex).
 4. **Decide** an action per observation by comparing the detected voucher to the
    field's current value:
 
    | Color | Action | Meaning |
    |-------|--------|---------|
-   | 🟢 Green | **Update** | QR-confirmed voucher; field was empty or being filled |
-   | 🔵 Blue | **Update (review)** | Voucher came from OCR, not QR — double-check it |
+   | 🟢 Green | **Update** | Voucher confirmed by a QR or barcode scan; field was empty or being filled |
+   | 🔵 Blue | **Update (review)** | Voucher came from OCR, not a scanned code — double-check it |
    | ⚪ Grey | **Skip** | Field already holds the correct value |
    | 🟡 Amber | **Flag** | Detected voucher conflicts with an existing value |
 
@@ -52,11 +59,17 @@ Nothing is written to iNaturalist until you click **Apply updates** and confirm.
 ## Requirements
 
 - Python 3.8+
-- Required: `requests`, `opencv-python`, `numpy`
+- Required: `requests`, `opencv-python`, `numpy`, `pyzbar`
 
   ```bash
-  pip install requests opencv-python numpy
+  pip install requests opencv-python numpy pyzbar
   ```
+
+  `pyzbar` is the ZBar barcode/QR reader used to decode 1D tube-label
+  barcodes. Its Windows and macOS wheels bundle the native ZBar library; on
+  Linux also install it with `sudo apt-get install libzbar0`. If `pyzbar` is
+  missing the app still runs — it just falls back to the OpenCV QR decoder and
+  OCR, and can't read 1D barcodes.
 
 - **OCR fallback (recommended, on by default):** the bundled `RapidOCR`
   engine — pip-installable, no separate program to download. The first time
@@ -67,7 +80,6 @@ Nothing is written to iNaturalist until you click **Apply updates** and confirm.
   pip install rapidocr-onnxruntime
   ```
 
-- Optional, for QR decoding robustness: `pyzbar`
 - Optional, **alternative** OCR engine — Tesseract, for users who already
   have it. Selectable via the **Engine** picker in the OCR fallback section;
   needs both the Python wrapper and the engine itself:
@@ -141,7 +153,7 @@ you. You can also change the starting field via `DEFAULT_FIELD_NAME` /
 ### Code format
 
 The **Code format** control (under **Voucher matching**) chooses how a voucher
-ID is recognized in the decoded QR/OCR text. Pick a preset, or **Custom** to
+ID is recognized in the decoded QR / barcode / OCR text. Pick a preset, or **Custom** to
 type your own regex.
 Matching is always case-insensitive, and the presets are word-bounded so stray
 text from a photo with no label is unlikely to be mistaken for a voucher.
@@ -150,7 +162,7 @@ text from a photo with no label is unlikely to be mistaken for a voucher.
 |--------|---------|---------|
 | **Prefix-Number** (default) | `\b(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{2,4}-\d{3,5}\b` | 2–4 alphanumeric chars (≥1 letter) + hyphen + 3–5 digits — `BT-001`, `ABC-1234`, `AB12-34567` |
 | **Numbers only** | `\b\d{3,6}\b` | 3–6 digits — `00421`, `123456` |
-| **Alphanumeric** | `\b…[A-Za-z0-9]{4,10}\b` | 4–10 chars with at least one letter *and* one digit — `AB12`, `A1B2C3` |
+| **Alphanumeric** | `\b…[A-Za-z0-9]{4,10}\b` | 4–10 chars with at least one letter *and* one digit — `AB12`, `A1B2C3`, and printed tube-barcode codes like `10638747MB` |
 | **Custom** | *(your regex)* | Whatever you enter; the box unlocks when selected |
 
 The default selection is set by `DEFAULT_VOUCHER_FORMAT` in the
@@ -210,8 +222,8 @@ anything on disk, skip browser sign-in and paste a token each session instead.
 
 The standalone `VoucherSync.exe` is produced with
 [PyInstaller](https://pyinstaller.org/) from `inat_voucher_sync.spec`, which
-bundles the OCR engine (RapidOCR models + the onnxruntime runtime) so the app
-works with no install.
+bundles the OCR engine (RapidOCR models + the onnxruntime runtime) and the ZBar
+barcode reader (`pyzbar` + its native library) so the app works with no install.
 
 - **Automatically (recommended):** the
   [`Build Windows executable`](.github/workflows/build-windows.yml) GitHub
