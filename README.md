@@ -31,10 +31,12 @@ what changed between releases, see [CHANGELOG.md](CHANGELOG.md).
      upscaled before decoding so angled field shots still work.
    - If no QR is found, it tries to **decode a 1D barcode** — the linear
      barcode printed on a specimen-tube label (Code 128/39/93, EAN/UPC, and
-     related symbologies), read with ZBar (`pyzbar`). It runs over the same
-     deskewed, upscaled label crops, so a barcode running along the length of a
-     tube still decodes. A barcode is a **hard decode**, so — like a QR — its
-     value is treated as confirmed (green), not flagged for review.
+     related symbologies), read with ZBar (`pyzbar`). A coherence-ranked,
+     multi-scale search with contrast equalization (CLAHE) and rotation reads
+     the barcode even when the tube is tilted, curved, small in frame, in shade,
+     or washed out by glare, and beside competing texture like mushroom gills or
+     foliage. A barcode is a **hard decode**, so — like a QR — its value is
+     treated as confirmed (green), not flagged for review.
    - If neither a QR nor a barcode is found, an **OCR fallback** reads the
      printed ID off the label. It's **on by default** and uses a bundled engine
      that needs no separate install. OCR-derived values are flagged blue for

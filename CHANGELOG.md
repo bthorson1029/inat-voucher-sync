@@ -4,6 +4,17 @@ All notable changes to iNaturalist Voucher Sync are recorded here. Versions
 follow the `vMAJOR.MINOR.PATCH` tags on the repository; pushing a `v*` tag
 builds `VoucherSync.exe` and attaches it to the matching GitHub Release.
 
+## [1.2.2] - 2026-07-27
+
+### Fixed
+- Much better barcode recall on hard field photos. Tube labels that are tilted,
+  curved, small in frame, in shade, or washed out by glare — and those beside
+  competing texture like mushroom gills or foliage — now decode reliably. The
+  reader adds CLAHE contrast equalization, tries both a plain and an equalized
+  Otsu threshold per candidate (neither wins alone), searches four window scales
+  with rotation, and caps its work so a photo with no barcode still returns
+  promptly. Verified against a set of previously-failing observations.
+
 ## [1.2.1] - 2026-07-27
 
 ### Fixed

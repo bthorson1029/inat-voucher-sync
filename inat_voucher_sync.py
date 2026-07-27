@@ -67,7 +67,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # App version — the single source of truth.  Keep in step with the release tag
 # (see CHANGELOG.md); it's also sent in the API User-Agent below.
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 API        = "https://api.inaturalist.org/v1"
 WEB        = "https://www.inaturalist.org"
@@ -678,34 +678,39 @@ def _barcode_tile_coherence(tile):
     return float(num.sum() / den.sum())
 
 
-def _barcode_tiled_scan(gray, scan, scales=(0.5, 0.33), overlap=0.4,
-                        long_target=1100, angle_step=10, tiles_per_scale=6):
-    """Fallback barcode search for a small, angled barcode on a cluttered field
-    background, where whole-frame decoding and the bright-rectangle label
-    detector both miss it (a tube barcode is a thin diagonal strip on a curved,
-    shiny surface, and a global threshold drowns its bars in the background).
+def _barcode_tiled_scan(gray, scan, clahe, scales=(0.7, 0.5, 0.35, 0.25),
+                        overlap=0.5, long_target=1100, angle_step=10,
+                        tiles_per_scale=7, budget=250):
+    """Coherence-ranked, multi-scale search for a barcode on a cluttered field
+    background, where whole-frame decoding misses it (a tube barcode is a thin
+    strip on a curved, shiny surface, and a global threshold drowns its bars in
+    the background — mushroom gills, foliage and grass add competing texture).
 
-    For each window size in `scales` (as a fraction of the shorter image side),
-    it slides overlapping windows, ranks them by orientation coherence
+    For each window size in `scales` (a fraction of the shorter image side) it
+    slides overlapping windows, ranks them by orientation coherence
     (`_barcode_tile_coherence`), and for the most barcode-like tiles upscales the
-    window so its side reaches `long_target` and rotates through 0–90° applying a
-    *local* Otsu threshold before handing each to `scan(image) -> (text, sym)`.
-    Two window sizes matter because a tube fills anywhere from a third to most of
-    the frame; a tighter window on a distant tube upscales its bars enough to
-    decode.  A local threshold is what isolates the bars once a window is centred
-    on the label.
+    window so its side reaches `long_target`, then rotates through 0–90°.  At
+    each angle it tries a *local* Otsu threshold on **both** the plain upscale
+    and a CLAHE-equalized copy, handing each to `scan(image) -> (text, sym)`.
 
-    Rotations span only 0–90° because ZBar reads both horizontal and vertical
-    bars, so that range covers every bar orientation; the 10° step stays inside
-    ZBar's angular tolerance for a degraded field barcode (a coarser step skips
-    readable-but-narrow angle windows).  Bounded work: at most
-    `len(scales) * tiles_per_scale` tiles × one 0–90° sweep.  Returns
+    Why both thresholds: neither wins alone.  CLAHE rescues labels lost to glare,
+    shade, or low contrast, but *degrades* some normal-contrast labels a plain
+    Otsu reads cleanly — so the union is what achieves full recall on real field
+    photos.  Four window sizes matter because a tube fills anywhere from a
+    quarter to most of the frame; a tighter window on a distant tube upscales its
+    bars enough to decode.
+
+    Rotations span only 0–90° (ZBar reads both horizontal and vertical bars) and
+    the 10° step stays inside ZBar's angular tolerance for a degraded barcode.
+    `budget` caps the total ZBar attempts so a genuinely barcode-free photo
+    returns in bounded time instead of exhausting every tile.  Returns
     (text, symbology) or (None, None).
     """
     import cv2
     import numpy as np
     h, w = gray.shape[:2]
     short = min(h, w)
+    calls = 0
     for frac in scales:
         win = int(short * frac)
         if win < 40:
@@ -728,21 +733,28 @@ def _barcode_tiled_scan(gray, scan, scales=(0.5, 0.33), overlap=0.4,
         for _coh, tile in tiles[:tiles_per_scale]:
             big = cv2.resize(tile, None, fx=scale, fy=scale,
                              interpolation=cv2.INTER_CUBIC)
+            enh = clahe.apply(big)
             bh, bw = big.shape[:2]
             center = (bw / 2.0, bh / 2.0)
             canvas = int(np.hypot(bh, bw))
             for ang in range(0, 90, angle_step):
                 if ang == 0:
-                    rot = big
+                    rot_plain, rot_enh = big, enh
                 else:
                     mat = cv2.getRotationMatrix2D(center, ang, 1.0)
-                    rot = cv2.warpAffine(big, mat, (canvas, canvas),
-                                         borderValue=255)
-                _, otsu = cv2.threshold(rot, 0, 255,
-                                        cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                text, sym = scan(otsu)
-                if text:
-                    return text, sym
+                    rot_plain = cv2.warpAffine(big, mat, (canvas, canvas),
+                                               borderValue=255)
+                    rot_enh = cv2.warpAffine(enh, mat, (canvas, canvas),
+                                             borderValue=255)
+                for variant in (rot_plain, rot_enh):
+                    _, otsu = cv2.threshold(variant, 0, 255,
+                                            cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                    text, sym = scan(otsu)
+                    calls += 1
+                    if text:
+                        return text, sym
+                    if calls >= budget:
+                        return None, None
     return None, None
 
 
@@ -750,13 +762,12 @@ def decode_barcode(img, cache):
     """Decode a 1D linear barcode (Code 128/39/93, EAN/UPC, …) from a field
     photo using ZBar (pyzbar) — e.g. the printed label on a specimen tube.
 
-    Mirrors decode_qr: it reuses the shared per-observation `cache` so detection
-    work isn't repeated.  Three passes, cheapest first:
-      1. the full frame (grayscale / upscaled variants ZBar likes);
-      2. the ranked, deskewed, upscaled label crops (each also tried rotated
-         90° for a barcode running along a tube's long axis);
-      3. a coherence-ranked tiled fallback (`_barcode_tiled_scan`) for a small,
-         diagonal barcode on a busy background that the first two passes miss.
+    Reuses the shared per-observation `cache`.  Two passes:
+      1. a quick full-frame pass — plain and CLAHE-equalized, raw and Otsu, at
+         native scale — that reads an easy, aligned barcode instantly;
+      2. a coherence-ranked, multi-scale tiled search (`_barcode_tiled_scan`)
+         with rotation and a plain/CLAHE dual threshold, for a small, tilted,
+         curved, or glare-affected barcode on a busy background.
 
     Returns (text, symbology, error).  On a clean decode `error` is None; when
     pyzbar isn't installed it returns "pyzbar_not_installed" so the caller can
@@ -788,34 +799,27 @@ def decode_barcode(img, cache):
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         cache["gray"] = gray
 
-    # Full frame first — grayscale is what ZBar likes.  No upscaling here: a
-    # barcode big enough to read whole-frame reads without it, and running ZBar
-    # on a 2× copy of a multi-megapixel original is slow for little gain — the
-    # tiled pass below handles small barcodes far better.
-    for variant in (gray,
-                    cv2.threshold(gray, 0, 255,
-                                  cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]):
-        text, sym = _scan(variant)
-        if text:
-            return text, sym, None
+    # CLAHE (contrast-limited adaptive histogram equalization) evens out glare
+    # and shade so a barcode's bars separate under Otsu.  Built per call: each
+    # observation runs in its own scan-worker thread and a shared cv2 CLAHE
+    # object isn't safe to call across threads.
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
 
-    # Then the deskewed, upscaled label crops — far more decodable for a small
-    # or angled label in a wide field photo.
-    try:
-        for crop in _get_candidates(img, cache):
-            for variant in (crop, cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)):
-                text, sym = _scan(variant)
-                if text:
-                    return text, sym, None
-    except Exception:
-        pass
+    # Quick full-frame pass: plain and CLAHE, raw and Otsu, native scale, angle
+    # 0.  A large, aligned barcode reads here in a handful of ZBar calls before
+    # the heavier tiled search runs.
+    for base in (gray, clahe.apply(gray)):
+        for variant in (base,
+                        cv2.threshold(base, 0, 255,
+                                      cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]):
+            text, sym = _scan(variant)
+            if text:
+                return text, sym, None
 
-    # Last resort: coherence-ranked tiled scan.  A tube barcode is a thin
-    # diagonal strip on a curved, shiny surface in leaf litter — too elongated
-    # for the label detector's aspect filter and too small for a whole-frame
-    # global threshold, but decodable once a window isolates it.
+    # Coherence-ranked, multi-scale tiled search — the workhorse for real field
+    # photos (small/tilted/curved/glare barcodes in leaf litter).
     try:
-        text, sym = _barcode_tiled_scan(gray, _scan)
+        text, sym = _barcode_tiled_scan(gray, _scan, clahe)
         if text:
             return text, sym, None
     except Exception:
