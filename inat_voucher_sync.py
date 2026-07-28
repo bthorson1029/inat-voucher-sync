@@ -67,7 +67,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # App version — the single source of truth.  Keep in step with the release tag
 # (see CHANGELOG.md); it's also sent in the API User-Agent below.
-__version__ = "1.2.2"
+__version__ = "1.3.0"
 
 API        = "https://api.inaturalist.org/v1"
 WEB        = "https://www.inaturalist.org"
@@ -1804,6 +1804,11 @@ ROW_COLOR = {
     TAG_ZEBRA1: COL["zebra1"],
 }
 
+# Preview-queue column ids, in display order.  Module-level because both the
+# Treeview and the model-side sort index into them (see _row_values).
+QUEUE_COLS = ("obs_id", "taxon", "uploaded", "detected",
+              "current", "action", "reason")
+
 
 class ScrollFrame(tk.Frame):
     """A vertically scrollable container so the window's content stays reachable
@@ -1906,6 +1911,27 @@ class VoucherSyncApp(tk.Tk):
         self._worker = None
         self._cancel = threading.Event()
         self._log_open = False
+
+        # Preview-queue model.  `_queue_rows` — not the Treeview — is the source
+        # of truth for what the queue holds, so the view can be filtered, sorted
+        # and rebuilt (for a pop-out) without losing rows.  It matters most
+        # mid-scan: rows stream in one at a time and `_rows` isn't populated
+        # until the run finishes.
+        self._queue_rows   = []
+        self._filter       = None    # None, or one of UPDATE / SKIP / FLAG
+        self._chips_dirty  = False   # coalesces chip refreshes into _poll ticks
+        # Sort state lives here, not in _build_tree: the tree is rebuilt when a
+        # panel is popped out or docked, and resetting there would silently drop
+        # the user's sort.
+        self._sort_col     = None
+        self._sort_reverse = False
+
+        # Pop-out windows (None while docked) and their remembered geometry, so
+        # a window placed on a second monitor reopens where it was left.
+        self._queue_win = None
+        self._log_win   = None
+        self._queue_win_geom = None
+        self._log_win_geom   = None
 
         self._build_ui()
         self._poll()
@@ -2511,25 +2537,64 @@ class VoucherSyncApp(tk.Tk):
     def _build_results(self, parent):
         head = tk.Frame(parent, bg=COL["card_bg"])
         head.pack(fill="x", pady=(22, 11))
-        tk.Label(head, text="Preview queue", bg=COL["card_bg"],
+
+        # Packed first on purpose: the packer allocates space in declaration
+        # order, so a right-hand item declared after a greedy left one can get
+        # squeezed off the edge.
+        self._queue_pop_lbl = tk.Label(
+            head, text="Pop out ↗", bg=COL["card_bg"], fg=COL["primary"],
+            cursor="hand2",
+            font=(F["btn_sm"][0], F["btn_sm"][1], "bold underline"))
+        self._queue_pop_lbl.pack(side="right", anchor="n")
+        self._queue_pop_lbl.bind("<Button-1>", self._pop_queue)
+
+        titlebox = tk.Frame(head, bg=COL["card_bg"])
+        titlebox.pack(side="left", padx=(0, 14))
+        tk.Label(titlebox, text="Preview queue", bg=COL["card_bg"],
                  fg=COL["text"], font=(F["title"][0], 11, "bold")).pack(
-            side="left", padx=(0, 10))
-        self._chip_update = self._make_chip(head)
-        self._chip_skip = self._make_chip(head)
-        self._chip_flag = self._make_chip(head)
-        tk.Label(head, text="Double-click any row to open in browser →",
+            anchor="w")
+        hintrow = tk.Frame(titlebox, bg=COL["card_bg"])
+        hintrow.pack(anchor="w", pady=(2, 0))
+        tk.Label(hintrow, text="Double-click any row to open in browser →",
                  bg=COL["card_bg"], fg=COL["muted"], font=F["help"]).pack(
-            side="right")
+            side="left")
+        # Shown only while a chip filter is active.
+        self._filter_note = tk.Label(
+            hintrow, text="· Show all", bg=COL["card_bg"], fg=COL["primary"],
+            cursor="hand2", font=(F["help"][0], F["help"][1], "underline"))
+        self._filter_note.bind("<Button-1>", lambda _e: self._set_filter(None))
+
+        chipbox = tk.Frame(head, bg=COL["card_bg"])
+        chipbox.pack(side="left", anchor="n")
+        self._chip_update = self._make_chip(chipbox, UPDATE)
+        self._chip_skip   = self._make_chip(chipbox, SKIP)
+        self._chip_flag   = self._make_chip(chipbox, FLAG)
         self._reset_chips()
 
-        tree_card = tk.Frame(parent, bg=COL["card_bg"], highlightthickness=1,
-                             highlightbackground=COL["card_border"])
-        tree_card.pack(fill="both", expand=True)
-        self._build_tree(tree_card)
+        # A permanent slot whose single child is either the queue or, while the
+        # queue is popped out, a placeholder.
+        self._queue_slot = tk.Frame(parent, bg=COL["card_bg"])
+        self._queue_slot.pack(fill="both", expand=True)
+        self._mount_queue(self._queue_slot)
 
-    def _make_chip(self, parent):
-        lbl = tk.Label(parent, font=F["chip"], padx=10, pady=3)
+    def _mount_queue(self, parent):
+        """Build the bordered queue card and its tree inside `parent`."""
+        card = tk.Frame(parent, bg=COL["card_bg"], highlightthickness=1,
+                        highlightbackground=COL["card_border"])
+        card.pack(fill="both", expand=True)
+        self._build_tree(card)
+        return card
+
+    def _make_chip(self, parent, action):
+        # highlightthickness is set once, at creation, and only its colour is
+        # toggled later — flipping the thickness would resize the chip and make
+        # the whole header jump when a filter is selected.
+        lbl = tk.Label(parent, font=F["chip"], padx=10, pady=3,
+                       cursor="hand2", highlightthickness=2,
+                       highlightbackground=COL["card_bg"],
+                       highlightcolor=COL["card_bg"])
         lbl.pack(side="left", padx=(0, 6))
+        lbl.bind("<Button-1>", lambda _e, a=action: self._set_filter(a))
         return lbl
 
     def _style_chip(self, lbl, count, word, on_bg, on_fg):
@@ -2538,20 +2603,53 @@ class VoucherSyncApp(tk.Tk):
         else:
             lbl.configure(text=f"0 {word}", bg=COL["subtle"], fg=COL["muted"])
 
+    def _set_filter(self, action):
+        """Show only rows of `action`.  Selecting the active chip again — or
+        passing None — clears the filter."""
+        self._filter = None if self._filter == action else action
+        self._refresh_chip_styles()
+        self._render_queue()
+
+    def _refresh_chip_styles(self):
+        """Ring the active filter's chip, and show the 'Show all' escape hatch.
+
+        Must run *after* _style_chip, which rewrites bg/fg unconditionally; the
+        ring rides on highlight options that _style_chip never touches.
+        """
+        if not hasattr(self, "_chip_update"):
+            return
+        for action, lbl in ((UPDATE, self._chip_update),
+                            (SKIP,   self._chip_skip),
+                            (FLAG,   self._chip_flag)):
+            ring = COL["text_med"] if self._filter == action else COL["card_bg"]
+            lbl.configure(highlightbackground=ring, highlightcolor=ring)
+        if self._filter and not self._filter_note.winfo_ismapped():
+            self._filter_note.pack(side="left", padx=(6, 0))
+        elif not self._filter and self._filter_note.winfo_ismapped():
+            self._filter_note.pack_forget()
+
     def _reset_chips(self):
+        self._filter = None
         self._style_chip(self._chip_update, 0, "update",
                          COL["green_bg"], COL["green_text"])
         self._style_chip(self._chip_skip, 0, "skip",
                          COL["skip_bg"], COL["skip_fg"])
         self._style_chip(self._chip_flag, 0, "flag",
                          COL["flag_bg"], COL["flag_fg"])
+        self._refresh_chip_styles()
 
     def _build_tree(self, parent):
-        cols = ("obs_id", "taxon", "uploaded", "detected",
-                "current", "action", "reason")
+        """Build the queue Treeview inside `parent` and point self._tree at it.
+
+        Called again whenever the queue is popped out or docked — Tk can't move
+        a widget between windows, so it's rebuilt in the new parent.  Nothing
+        here may reset view state (sort, filter): that lives on the app.
+        """
+        cols = QUEUE_COLS
         # Fixed visible height: inside the page scroller the tree no longer
         # stretches to fill, so give it a sensible row count (it keeps its own
-        # scrollbar for longer queues).
+        # scrollbar for longer queues).  In a pop-out window grid weights let it
+        # stretch, so this acts only as a minimum.
         self._tree = ttk.Treeview(parent, columns=cols, show="headings",
                                   selectmode="browse", style="Queue.Treeview",
                                   height=16)
@@ -2587,16 +2685,23 @@ class VoucherSyncApp(tk.Tk):
         parent.rowconfigure(0, weight=1)
         parent.columnconfigure(0, weight=1)
 
+        # Shown in the tree's grid cell when the queue has nothing to display.
+        # Built from `parent` so it follows the tree into a pop-out window.
+        self._tree_empty = tk.Label(parent, bg=COL["card_bg"], fg=COL["muted"],
+                                    font=F["help"], justify="center", pady=40)
+
         self._tree.bind("<Double-1>", self._open_url)
         self._tree.bind("<Return>",   self._open_url)
-        self._sort_reverse = False
-        self._sort_col     = None
+        # Escape clears an active chip filter; bound on the tree so it works in
+        # the pop-out window too.
+        self._tree.bind("<Escape>", lambda _e: self._set_filter(None))
 
     # ----- collapsible run log --------------------------------------------- #
     def _build_log(self, parent):
         card = tk.Frame(parent, bg=COL["card_bg"], highlightthickness=1,
                         highlightbackground=COL["card_border"])
         card.pack(fill="x", pady=(16, 0))
+        self._log_card = card
 
         header = tk.Frame(card, bg=COL["header_bg"], cursor="hand2")
         header.pack(fill="x")
@@ -2608,33 +2713,240 @@ class VoucherSyncApp(tk.Tk):
         self._log_lines = tk.Label(header, text="0 lines", bg=COL["header_bg"],
                                    fg=COL["muted"], font=F["help"])
         self._log_lines.pack(side="left", padx=(9, 0))
+        self._log_pop_lbl = tk.Label(
+            header, text="Pop out ↗", bg=COL["header_bg"], fg=COL["primary"],
+            cursor="hand2",
+            font=(F["btn_sm"][0], F["btn_sm"][1], "bold underline"))
+        # Opts this label out of the expand/collapse binding applied below.
+        self._log_pop_lbl._no_toggle = True
+        self._log_pop_lbl.pack(side="right", padx=(0, 14))
+        self._log_pop_lbl.bind("<Button-1>", self._pop_log)
         self._log_hint = tk.Label(header, text="click to expand",
                                   bg=COL["header_bg"], fg=COL["muted2"],
                                   font=F["help"])
-        self._log_hint.pack(side="right", padx=(0, 14))
+        self._log_hint.pack(side="right", padx=(0, 12))
         header.bind("<Button-1>", self._toggle_log)
         for child in header.winfo_children():
+            # The pop-out link is a control in its own right — without this
+            # guard, clicking it would also expand or collapse the log.
+            if getattr(child, "_no_toggle", False):
+                continue
             child.bind("<Button-1>", self._toggle_log)
 
-        self._log_body = tk.Frame(card, bg=COL["subtle"])
+        # A permanent slot holding either the log body or, while the log is
+        # popped out, a placeholder.
+        self._log_slot = tk.Frame(card, bg=COL["card_bg"])
+        self._log_body = tk.Frame(self._log_slot, bg=COL["subtle"])
         tk.Frame(self._log_body, bg=COL["divider"], height=1).pack(fill="x")
+        self._mount_log(self._log_body)
+        # Collapsed by default — the slot is packed only when toggled open.
+
+    def _mount_log(self, parent):
+        """Build the log text widget inside `parent` and point self._log at it."""
         self._log = scrolledtext.ScrolledText(
-            self._log_body, height=9, state="disabled", font=F["log"],
+            parent, height=9, state="disabled", font=F["log"],
             wrap="word", bd=0, relief="flat", bg=COL["subtle"],
             fg=COL["text_soft"], padx=12, pady=10, highlightthickness=0)
         self._log.pack(fill="both", expand=True)
-        # Collapsed by default — body is packed only when toggled open.
+        return self._log
 
     def _toggle_log(self, _evt=None):
+        if self._log_win is not None:
+            # Popped out: there's nothing to expand here, so surface the window.
+            self._log_win.deiconify()
+            self._log_win.lift()
+            return "break"
         self._log_open = not self._log_open
         if self._log_open:
-            self._log_body.pack(fill="x")
+            self._log_slot.pack(fill="x")
+            self._log_body.pack(fill="both", expand=True)
             self._log_arrow.configure(text="▾")
             self._log_hint.configure(text="click to collapse")
         else:
-            self._log_body.pack_forget()
+            self._log_slot.pack_forget()
             self._log_arrow.configure(text="▸")
             self._log_hint.configure(text="click to expand")
+
+    # ----- pop-out windows -------------------------------------------------- #
+    #
+    # Tk can't move a widget between windows, so "popping out" a panel means
+    # rebuilding it under a Toplevel and re-pointing self._tree / self._log at
+    # the new widget.  Two rules keep that safe:
+    #
+    #   1. Build the replacement and re-point BEFORE destroying the old widget,
+    #      so those attributes never name a dead widget.  _poll() writes to them
+    #      every 80 ms and would otherwise raise mid-swap.
+    #   2. Clear the window handle before destroy(), because WM_DELETE_WINDOW
+    #      routes back into the dock handler and would otherwise re-enter.
+    #
+    # The queue survives the rebuild because _queue_rows, not the Treeview, is
+    # the source of truth — including mid-scan, when rows are still streaming.
+
+    def _new_pop_window(self, title, geom, default_size):
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.configure(bg=COL["card_bg"])
+        # Deliberately no transient()/grab_set(): these are independent windows,
+        # so they keep their own taskbar entry and can sit on another monitor.
+        if geom:
+            win.geometry(geom)
+        else:
+            w, h = default_size
+            win.geometry(f"{w}x{h}+{self.winfo_rootx() + 40}"
+                         f"+{self.winfo_rooty() + 60}")
+        host = tk.Frame(win, bg=COL["card_bg"])
+        host.pack(fill="both", expand=True, padx=14, pady=14)
+        return win, host
+
+    def _make_pop_placeholder(self, parent, what, on_dock):
+        box = tk.Frame(parent, bg=COL["subtle"], highlightthickness=1,
+                       highlightbackground=COL["card_border"])
+        inner = tk.Frame(box, bg=COL["subtle"])
+        inner.pack(expand=True, pady=24)
+        tk.Label(inner, text=f"{what} is open in a separate window.",
+                 bg=COL["subtle"], fg=COL["muted"], font=F["help"]).pack()
+        link = tk.Label(inner, text="Bring it back ↙", bg=COL["subtle"],
+                        fg=COL["primary"], cursor="hand2",
+                        font=(F["btn_sm"][0], F["btn_sm"][1], "bold underline"))
+        link.pack(pady=(6, 0))
+        link.bind("<Button-1>", on_dock)
+        return box
+
+    # ----- preview queue pop-out ------------------------------------------- #
+    def _capture_queue_state(self):
+        t = self._tree
+        return {"sel":  t.selection(),
+                "yv":   t.yview()[0],
+                "cols": {c: t.column(c, "width") for c in QUEUE_COLS}}
+
+    def _restore_queue_state(self, st):
+        t = self._tree
+        # Widths before rows: with stretch enabled on TAXON, populating first
+        # lets Tk redistribute the widths we're trying to restore.
+        for col, width in st["cols"].items():
+            t.column(col, width=width)
+        sel = [i for i in st["sel"] if t.exists(i)]
+        if sel:
+            t.selection_set(sel)
+            t.focus(sel[0])
+            t.see(sel[0])
+        else:
+            # A freshly built tree hasn't laid out yet, so defer the scroll.
+            self.after_idle(lambda: self._safe_yview(st["yv"]))
+
+    def _safe_yview(self, fraction):
+        try:
+            self._tree.yview_moveto(fraction)
+        except tk.TclError:
+            pass
+
+    def _pop_queue(self, _evt=None):
+        if self._queue_win is not None:
+            self._queue_win.deiconify()
+            self._queue_win.lift()
+            self._queue_win.focus_force()
+            return "break"
+        state = self._capture_queue_state()
+        win, host = self._new_pop_window("Preview queue — Voucher Sync",
+                                         self._queue_win_geom, (1100, 680))
+        stale = self._queue_slot.winfo_children()
+        self._mount_queue(host)            # self._tree now points at the new tree
+        self._render_queue()
+        self._restore_queue_state(state)
+        for w in stale:                    # only now is the old tree expendable
+            w.destroy()
+        self._queue_placeholder = self._make_pop_placeholder(
+            self._queue_slot, "The preview queue", self._dock_queue)
+        self._queue_placeholder.configure(height=140)
+        self._queue_placeholder.pack_propagate(False)
+        self._queue_placeholder.pack(fill="both", expand=True)
+        win.protocol("WM_DELETE_WINDOW", self._dock_queue)
+        win.bind("<Escape>", self._dock_queue)
+        self._queue_win = win
+        self._queue_pop_lbl.configure(text="Dock ↙")
+        self._queue_pop_lbl.bind("<Button-1>", self._dock_queue)
+        self._tree.focus_set()
+        return "break"
+
+    def _dock_queue(self, _evt=None):
+        win = self._queue_win
+        if win is None:
+            return "break"
+        self._queue_win_geom = win.geometry()
+        self._queue_win = None             # before destroy: kills re-entry
+        state = self._capture_queue_state()
+        if getattr(self, "_queue_placeholder", None) is not None:
+            self._queue_placeholder.destroy()
+            self._queue_placeholder = None
+        self._mount_queue(self._queue_slot)
+        self._render_queue()
+        self._restore_queue_state(state)
+        win.destroy()                      # safe: self._tree already re-pointed
+        self._queue_pop_lbl.configure(text="Pop out ↗")
+        self._queue_pop_lbl.bind("<Button-1>", self._pop_queue)
+        return "break"
+
+    # ----- run log pop-out -------------------------------------------------- #
+    def _pop_log(self, _evt=None):
+        if self._log_win is not None:
+            self._log_win.deiconify()
+            self._log_win.lift()
+            self._log_win.focus_force()
+            return "break"
+        text = self._log.get("1.0", "end-1c")     # capture before any destroy
+        win, host = self._new_pop_window("Run log — Voucher Sync",
+                                         self._log_win_geom, (760, 520))
+        stale = self._log
+        self._mount_log(host)                     # self._log now the new widget
+        self._log.configure(state="normal")
+        self._log.insert("1.0", text)
+        self._log.configure(state="disabled")
+        self._log.see("end")
+        self._update_log_count()
+        stale.destroy()
+
+        self._log_open_before_pop = self._log_open
+        self._log_body.pack_forget()
+        self._log_placeholder = self._make_pop_placeholder(
+            self._log_slot, "The run log", self._dock_log)
+        self._log_placeholder.pack(fill="x")
+        self._log_slot.pack(fill="x")
+        self._log_arrow.configure(text="▪")
+        self._log_hint.configure(text="open in a separate window")
+
+        win.protocol("WM_DELETE_WINDOW", self._dock_log)
+        win.bind("<Escape>", self._dock_log)
+        self._log_win = win
+        self._log_pop_lbl.configure(text="Dock ↙")
+        self._log_pop_lbl.bind("<Button-1>", self._dock_log)
+        return "break"
+
+    def _dock_log(self, _evt=None):
+        win = self._log_win
+        if win is None:
+            return "break"
+        self._log_win_geom = win.geometry()
+        self._log_win = None               # before destroy: kills re-entry
+        text = self._log.get("1.0", "end-1c")
+        stale = self._log
+        self._mount_log(self._log_body)    # self._log back to the docked widget
+        self._log.configure(state="normal")
+        self._log.insert("1.0", text)
+        self._log.configure(state="disabled")
+        self._log.see("end")
+        self._update_log_count()
+        stale.destroy()
+        win.destroy()
+
+        if getattr(self, "_log_placeholder", None) is not None:
+            self._log_placeholder.destroy()
+            self._log_placeholder = None
+        # Restore whatever expand/collapse state the log had before popping.
+        self._log_open = not getattr(self, "_log_open_before_pop", False)
+        self._toggle_log()
+        self._log_pop_lbl.configure(text="Pop out ↗")
+        self._log_pop_lbl.bind("<Button-1>", self._pop_log)
+        return "break"
 
     @staticmethod
     def _action_tag(row, index=0):
@@ -2852,51 +3164,114 @@ class VoucherSyncApp(tk.Tk):
         n = max(0, int(self._log.index("end-1c").split(".")[0]) - 1)
         self._log_lines.configure(text=f"{n} line{'' if n == 1 else 's'}")
 
-    def _tree_insert(self, row):
-        index = len(self._tree.get_children(""))
+    @staticmethod
+    def _row_values(row):
+        """The row's cell values, in QUEUE_COLS order."""
+        return (
+            row["observation_id"],
+            row["taxon"],
+            row["upload_date"],
+            row["detected_voucher"] or "—",
+            row["current_value"] or "—",
+            row["action"].upper(),
+            row["reason"],
+        )
+
+    def _tree_insert(self, row, index=None):
+        """Append `row` to the tree.  `index` is its display position, which
+        decides zebra striping; it defaults to the end of the current view."""
+        iid = str(row["observation_id"])
+        if self._tree.exists(iid):
+            return
+        if index is None:
+            index = len(self._tree.get_children(""))
         self._tree.insert(
             "", "end",
-            iid=str(row["observation_id"]),
-            values=(
-                row["observation_id"],
-                row["taxon"],
-                row["upload_date"],
-                row["detected_voucher"] or "—",
-                row["current_value"] or "—",
-                row["action"].upper(),
-                row["reason"],
-            ),
+            iid=iid,
+            values=self._row_values(row),
             tags=(self._action_tag(row, index),),
         )
 
     def _tree_refresh_row(self, row):
+        """Update a row in place after its action/value changed (e.g. once an
+        update has been applied).  If it no longer matches the active filter it
+        drops out of the view."""
         iid = str(row["observation_id"])
+        self._chips_dirty = True
         if not self._tree.exists(iid):
+            return
+        if self._filter and row["action"] != self._filter:
+            self._tree.delete(iid)
+            self._set_queue_empty_state(len(self._tree.get_children("")))
             return
         index = self._tree.index(iid)
         self._tree.item(
             iid,
             tags=(self._action_tag(row, index),),
-            values=(
-                row["observation_id"],
-                row["taxon"],
-                row["upload_date"],
-                row["detected_voucher"] or "—",
-                row["current_value"] or "—",
-                row["action"].upper(),
-                row["reason"],
-            ),
+            values=self._row_values(row),
         )
+
+    def _queue_add_row(self, row):
+        """Take one streamed row into the model and, if it passes the filter,
+        into the view.  Deliberately an append rather than a full re-render:
+        re-rendering per row would be quadratic over a long scan."""
+        self._queue_rows.append(row)
+        self._chips_dirty = True
+        if self._filter and row["action"] != self._filter:
+            return
+        self._tree_insert(row)
+        self._set_queue_empty_state(None)
+
+    def _visible_rows(self):
+        """The model rows the view should show, filtered and sorted."""
+        rows = ([r for r in self._queue_rows if r["action"] == self._filter]
+                if self._filter else list(self._queue_rows))
+        if self._sort_col in QUEUE_COLS:
+            i = QUEUE_COLS.index(self._sort_col)
+            # Sort on the displayed strings, matching what the column shows
+            # (so OBS ID orders lexicographically, as it always has).
+            rows.sort(key=lambda r: str(self._row_values(r)[i]),
+                      reverse=self._sort_reverse)
+        return rows
+
+    def _render_queue(self):
+        """Rebuild the whole view from the model.  Used after a filter or sort
+        change and after the tree is rebuilt in a new window."""
+        kids = self._tree.get_children("")
+        if kids:
+            self._tree.delete(*kids)
+        rows = self._visible_rows()
+        for i, row in enumerate(rows):
+            self._tree_insert(row, i)
+        self._set_queue_empty_state(len(rows))
+
+    def _set_queue_empty_state(self, n_visible):
+        """Swap the tree for an explanatory label when there's nothing to show.
+        `n_visible=None` means 'rows exist' — the cheap path used per streamed
+        row.  A real placeholder *row* would break double-click-to-open, which
+        derives the observation URL straight from the row id."""
+        if n_visible is None or n_visible:
+            self._tree_empty.grid_remove()
+            self._tree.grid()
+            return
+        if not self._queue_rows:
+            msg = "Run a preview to populate the queue."
+        else:
+            hidden = len(self._queue_rows)
+            msg = (f"No “{self._filter}” rows in this run.\n"
+                   f"{hidden} row{'' if hidden == 1 else 's'} hidden by the "
+                   "filter — click the chip again to show all.")
+        self._tree_empty.configure(text=msg)
+        self._tree.grid_remove()
+        self._tree_empty.grid(row=0, column=0, sticky="nsew")
 
     def _sort_tree(self, col):
         reverse = (self._sort_col == col) and (not self._sort_reverse)
         self._sort_col = col
         self._sort_reverse = reverse
-        data = [(self._tree.set(k, col), k)
-                for k in self._tree.get_children("")]
-        data.sort(reverse=reverse)
-        for idx, (_, k) in enumerate(data):
-            self._tree.move(k, "", idx)
+        # Sorting the model, not shuffling the view, so the order survives a
+        # rebuild and zebra striping is recomputed from the final positions.
+        self._render_queue()
 
     def _open_url(self, _=None):
         sel = self._tree.focus()
@@ -2938,8 +3313,11 @@ class VoucherSyncApp(tk.Tk):
         self._status_lbl.configure(text="Stopping…", fg=COL["text_med"])
 
     def _update_summary(self):
+        # Counts come from the queue model, so they tick up live during a scan
+        # rather than sitting at zero until it finishes — which matters now the
+        # chips are also the filter controls.
         counts = {UPDATE: 0, SKIP: 0, FLAG: 0}
-        for r in self._rows:
+        for r in self._queue_rows:
             counts[r["action"]] += 1
         self._style_chip(self._chip_update, counts[UPDATE], "update",
                          COL["green_bg"], COL["green_text"])
@@ -2947,6 +3325,9 @@ class VoucherSyncApp(tk.Tk):
                          COL["skip_bg"], COL["skip_fg"])
         self._style_chip(self._chip_flag, counts[FLAG], "flag",
                          COL["flag_bg"], COL["flag_fg"])
+        # Last: _style_chip rewrites the chip colours, so the active-filter ring
+        # has to be re-applied after it.
+        self._refresh_chip_styles()
 
     # ----------------------------------------------------------------------- #
     # Queue polling                                                             #
@@ -2990,7 +3371,7 @@ class VoucherSyncApp(tk.Tk):
                     self._prog_bar.configure(
                         mode="determinate", maximum=100, value=0)
                 elif kind == "row":
-                    self._tree_insert(msg["row"])
+                    self._queue_add_row(msg["row"])
                 elif kind == "row_refresh":
                     self._tree_refresh_row(msg["row"])
                 elif kind == "preview_done":
@@ -3009,7 +3390,20 @@ class VoucherSyncApp(tk.Tk):
                     self._count_lbl.configure(text="")
         except queue.Empty:
             pass
-        self.after(80, self._poll)
+        except tk.TclError:
+            # A widget torn down mid-dispatch (e.g. a panel being popped out or
+            # docked) must not take the pump with it — swallow and carry on.
+            pass
+        finally:
+            # Chip counts are refreshed at most once per tick rather than once
+            # per streamed row, so a large scan doesn't restyle them thousands
+            # of times.
+            if self._chips_dirty:
+                self._chips_dirty = False
+                self._update_summary()
+            # Rescheduling is unconditional: if this ever fails to run, every
+            # UI update in the app stops for good.
+            self.after(80, self._poll)
 
     # ----------------------------------------------------------------------- #
     # OCR engine availability / one-click install                             #
@@ -3337,6 +3731,10 @@ class VoucherSyncApp(tk.Tk):
 
     def _on_preview_done(self, rows, cancelled=False):
         self._rows = rows
+        # Reconcile the view with the authoritative result: the same row dicts,
+        # in observation order rather than the order they happened to finish in.
+        self._queue_rows = list(rows)
+        self._render_queue()
         self._update_summary()
         counts = {UPDATE: 0, SKIP: 0, FLAG: 0}
         ocr_count = 0
@@ -3443,6 +3841,9 @@ class VoucherSyncApp(tk.Tk):
         self._log_write(
             f"\nApply complete — {applied} written, {failed} failed.")
         self._update_summary()
+        # Applied rows have changed action, so re-stripe and drop any that no
+        # longer match an active filter.
+        self._render_queue()
         self._set_busy(False)
         self._set_preview_mode("preview")
 
@@ -3466,11 +3867,13 @@ class VoucherSyncApp(tk.Tk):
     # Clear                                                                    #
     # ----------------------------------------------------------------------- #
     def _clear(self):
-        for item in self._tree.get_children():
-            self._tree.delete(item)
-        self._rows = []
+        self._rows       = []
+        self._queue_rows = []
+        self._sort_col     = None
+        self._sort_reverse = False
+        self._reset_chips()           # zeroes the counts and clears the filter
+        self._render_queue()          # empties the view and shows the hint
         self._log_clear()
-        self._reset_chips()
         self._btn_apply.set_enabled(False)
         self._prog_bar.stop()
         self._prog_bar.configure(mode="determinate", maximum=100, value=0)

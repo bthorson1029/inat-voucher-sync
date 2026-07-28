@@ -57,6 +57,16 @@ what changed between releases, see [CHANGELOG.md](CHANGELOG.md).
    to CSV** for record-keeping. A long scan can be aborted mid-run with
    **Stop**.
 
+   The chips double as **filters**: click one to show only those rows, and click
+   it again (or press `Escape` over the queue) to show everything. Filtering
+   changes the view only — Export CSV always writes the whole run, and Apply
+   still applies every update.
+
+   The queue and the run log each have a **Pop out ↗** link that opens them in
+   their own window — handy for putting the queue on a second monitor while you
+   work in the main window. **Dock ↙**, or closing the window, brings it back;
+   rows and log lines keep arriving either way.
+
 Nothing is written to iNaturalist until you click **Apply updates** and confirm.
 
 ## Requirements
