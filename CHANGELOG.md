@@ -4,6 +4,32 @@ All notable changes to iNaturalist Voucher Sync are recorded here. Versions
 follow the `vMAJOR.MINOR.PATCH` tags on the repository; pushing a `v*` tag
 builds `VoucherSync.exe` and attaches it to the matching GitHub Release.
 
+## [1.3.0] - 2026-07-28
+
+### Added
+- **Pop-out panels.** The preview queue and the run log can each be opened in
+  their own window with the **Pop out ↗** link in their header, and put back
+  with **Dock ↙** (or by closing the window). They're independent windows, so
+  they get their own taskbar entry and can sit on a second monitor while the
+  main window is used for configuration; each remembers its size and position.
+  Rows and log lines keep streaming into a popped-out panel during a run.
+- **The summary chips are now filters.** Click **update**, **skip** or **flag**
+  to show only those rows; click the active chip again — or press `Escape` over
+  the queue, or use the **Show all** link — to clear it. The active chip is
+  ringed, and the counts now update live during a scan instead of staying at
+  zero until it finishes. Filtering only affects the view: **Export CSV** always
+  writes the whole run, and **Apply updates** still applies every update.
+
+### Changed
+- The "Double-click any row to open in browser" hint now sits under the
+  **Preview queue** title, which makes room for the pop-out link.
+
+### Fixed
+- Sorting the queue no longer leaves the alternating row shading stale.
+- A Tcl error while dispatching a UI update could permanently stop the app's
+  message pump, silently freezing every further update. It is now contained and
+  the pump always reschedules.
+
 ## [1.2.2] - 2026-07-27
 
 ### Fixed
