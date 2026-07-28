@@ -57,10 +57,18 @@ what changed between releases, see [CHANGELOG.md](CHANGELOG.md).
    to CSV** for record-keeping. A long scan can be aborted mid-run with
    **Stop**.
 
+   Every **Update** row carries a **checkbox** in the first column, ticked by
+   default. Untick one to leave that observation alone — handy for the occasional
+   OCR false positive — and the **Apply updates** button's count follows along.
+   Click the cell or press `Space` over a row to toggle it; click the column
+   heading to select or deselect every visible row. Skip and Flag rows have no
+   checkbox, because Apply never writes them.
+
    The chips double as **filters**: click one to show only those rows, and click
    it again (or press `Escape` over the queue) to show everything. Filtering
-   changes the view only — Export CSV always writes the whole run, and Apply
-   still applies every update.
+   changes the view only — Export CSV always writes the whole run (with a
+   `selected` column recording your choices), and select-all only ever touches
+   the rows you can see.
 
    The queue and the run log each have a **Pop out ↗** link that opens them in
    their own window — handy for putting the queue on a second monitor while you
@@ -142,9 +150,9 @@ Then in the window:
    default; you can turn it off or switch its **Engine** (built-in vs.
    Tesseract) in the OCR section.
 4. Click **Preview run** to build the queue — hit **Stop** to abort a scan in
-   progress — then review the color-coded results and **Apply updates**.
-   **Export CSV** saves the queue, and the collapsible **Run log** at the bottom
-   expands for a line-by-line trace.
+   progress — then review the color-coded results, untick any row you don't want
+   written, and **Apply updates**. **Export CSV** saves the queue, and the
+   collapsible **Run log** at the bottom expands for a line-by-line trace.
 
 ### Configuration defaults
 

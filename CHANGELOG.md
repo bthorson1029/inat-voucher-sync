@@ -4,6 +4,28 @@ All notable changes to iNaturalist Voucher Sync are recorded here. Versions
 follow the `vMAJOR.MINOR.PATCH` tags on the repository; pushing a `v*` tag
 builds `VoucherSync.exe` and attaches it to the matching GitHub Release.
 
+## [1.4.0] - 2026-07-28
+
+### Added
+- **Pick which rows to apply.** Every `UPDATE` row in the preview queue now has
+  a checkbox in a new leading column. Rows start checked, so a run behaves as it
+  always has — but a false positive can be unticked and left alone instead of
+  forcing a re-scan. Click the cell, or press `Space` over a focused row, to
+  toggle it; click the column heading to select or deselect every visible row
+  (an active chip filter is respected). `SKIP` and `FLAG` rows have no checkbox,
+  since **Apply updates** never writes them.
+- The chip row gains an **N of M selected** read-out, and the **Apply updates**
+  button carries the count it will write, e.g. `Apply updates (3)`. It disables
+  when nothing is checked.
+- **Export CSV** gains a `selected` column (`yes`/`no` on update rows, blank
+  otherwise). It still exports the whole run, so the record of what was skipped
+  or flagged is unchanged.
+
+### Changed
+- The run controls and the progress read-out swapped sides in the action bar:
+  status, progress bar and scan count now sit on the left, with **Preview run**,
+  **Apply updates**, **Export CSV** and **Clear** right-aligned.
+
 ## [1.3.0] - 2026-07-28
 
 ### Added

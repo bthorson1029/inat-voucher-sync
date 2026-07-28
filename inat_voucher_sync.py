@@ -67,7 +67,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # App version — the single source of truth.  Keep in step with the release tag
 # (see CHANGELOG.md); it's also sent in the API User-Agent below.
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 API        = "https://api.inaturalist.org/v1"
 WEB        = "https://www.inaturalist.org"
@@ -1213,6 +1213,9 @@ def build_row(client, obs, field_id, voucher_re, allow_overwrite,
         "raw_qr":           None,
         "raw_barcode":      None,   # populated when a 1D barcode is decoded
         "raw_ocr":          None,   # populated when OCR fallback runs
+        # Whether Apply should write this row.  Only meaningful once `action`
+        # settles on UPDATE; users clear it to drop false positives.
+        "selected":         True,
     }
 
     current_value, ofv_id = existing_ofv(obs, field_id)
@@ -1305,12 +1308,18 @@ def build_row(client, obs, field_id, voucher_re, allow_overwrite,
 def export_csv(rows, path):
     cols = ["observation_id", "url", "taxon", "upload_date", "detected_voucher",
             "field_state", "current_value", "action", "reason",
-            "raw_qr", "raw_barcode", "raw_ocr"]
+            "raw_qr", "raw_barcode", "raw_ocr", "selected"]
     with open(path, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
         writer.writeheader()
         for r in rows:
-            writer.writerow(r)
+            # Only UPDATE rows can be selected, and the flag is written as
+            # yes/no rather than the raw bool DictWriter would stringify.
+            out = dict(r)
+            out["selected"] = (
+                ("yes" if r.get("selected", True) else "no")
+                if r.get("action") == UPDATE else "")
+            writer.writerow(out)
 
 
 # ---------------------------------------------------------------------------
@@ -1806,8 +1815,13 @@ ROW_COLOR = {
 
 # Preview-queue column ids, in display order.  Module-level because both the
 # Treeview and the model-side sort index into them (see _row_values).
-QUEUE_COLS = ("obs_id", "taxon", "uploaded", "detected",
+# "sel" is the leading checkbox column; its heading doubles as select-all.
+QUEUE_COLS = ("sel", "obs_id", "taxon", "uploaded", "detected",
               "current", "action", "reason")
+
+# Checkbox glyphs for the "sel" column and its heading.
+CHECK_ON  = "☑"
+CHECK_OFF = "☐"
 
 
 class ScrollFrame(tk.Frame):
@@ -1911,6 +1925,10 @@ class VoucherSyncApp(tk.Tk):
         self._worker = None
         self._cancel = threading.Event()
         self._log_open = False
+        # Gates the Apply button: a scan or an apply run is in flight.  Held
+        # here so _refresh_apply_state can recompute the count at any time
+        # (e.g. when a checkbox is toggled) without re-enabling mid-run.
+        self._is_busy = False
 
         # Preview-queue model.  `_queue_rows` — not the Treeview — is the source
         # of truth for what the queue holds, so the view can be filtered, sorted
@@ -2493,36 +2511,45 @@ class VoucherSyncApp(tk.Tk):
         inner = tk.Frame(bar, bg=COL["subtle"])
         inner.pack(fill="x", padx=16, pady=(0, 12))
 
+        # Buttons are declared before the progress stack on purpose: the packer
+        # allocates space in declaration order, so the right-hand cluster has to
+        # claim its width first.  Inside `btns` they still pack left-to-right,
+        # which keeps their visual order and paddings unchanged.
+        btns = tk.Frame(inner, bg=COL["subtle"])
+        btns.pack(side="right")
+
         self._btn_preview = FlatButton(
-            inner, text="Preview run", command=self._start_preview,
+            btns, text="Preview run", command=self._start_preview,
             fg="#ffffff", bg=COL["primary"], active=COL["primary_press"],
             disabled_fg="#ffffff", disabled_bg=COL["muted2"],
             font=F["btn"], padx=22)
         self._btn_preview.pack(side="left")
 
         # Apply turns green when there are updates to commit (success accent).
+        # Its label always carries the selected-row count, so the button only
+        # ever changes width by a digit rather than jumping between states.
         self._btn_apply = FlatButton(
-            inner, text="Apply updates", command=self._start_apply,
+            btns, text="Apply updates (0)", command=self._start_apply,
             fg="#ffffff", bg=COL["green"], active=COL["green_press"],
             disabled_fg=COL["muted2"], disabled_bg=COL["track"],
             font=F["btn"], padx=18)
         self._btn_apply.set_enabled(False)
         self._btn_apply.pack(side="left", padx=(10, 0))
 
-        self._secondary_btn(inner, "Export CSV", self._export_csv,
+        self._secondary_btn(btns, "Export CSV", self._export_csv,
                             padx=16).pack(side="left", padx=(10, 0))
 
         FlatButton(
-            inner, text="Clear", command=self._clear,
+            btns, text="Clear", command=self._clear,
             fg=COL["muted"], bg=COL["subtle"], active=COL["track"],
             disabled_fg=COL["muted2"], disabled_bg=COL["subtle"],
             font=F["btn"], padx=14).pack(side="left", padx=(6, 0))
 
         status = tk.Frame(inner, bg=COL["subtle"])
-        status.pack(side="right")
+        status.pack(side="left")
         self._status_lbl = tk.Label(status, text="Ready", bg=COL["subtle"],
                                     fg=COL["muted"], font=F["status"],
-                                    anchor="e")
+                                    anchor="w")
         self._status_lbl.pack(fill="x")
         self._prog_bar = ttk.Progressbar(
             status, length=190, mode="determinate",
@@ -2530,7 +2557,7 @@ class VoucherSyncApp(tk.Tk):
         self._prog_bar.pack(fill="x", pady=(5, 0))
         self._count_lbl = tk.Label(status, text="", bg=COL["subtle"],
                                    fg=COL["muted"], font=F["count"],
-                                   anchor="e")
+                                   anchor="w")
         self._count_lbl.pack(fill="x", pady=(4, 0))
 
     # ----- results: chips + preview queue ---------------------------------- #
@@ -2555,7 +2582,9 @@ class VoucherSyncApp(tk.Tk):
             anchor="w")
         hintrow = tk.Frame(titlebox, bg=COL["card_bg"])
         hintrow.pack(anchor="w", pady=(2, 0))
-        tk.Label(hintrow, text="Double-click any row to open in browser →",
+        tk.Label(hintrow,
+                 text=f"Click {CHECK_ON} to include a row in Apply · "
+                      "double-click a row to open in browser →",
                  bg=COL["card_bg"], fg=COL["muted"], font=F["help"]).pack(
             side="left")
         # Shown only while a chip filter is active.
@@ -2569,6 +2598,11 @@ class VoucherSyncApp(tk.Tk):
         self._chip_update = self._make_chip(chipbox, UPDATE)
         self._chip_skip   = self._make_chip(chipbox, SKIP)
         self._chip_flag   = self._make_chip(chipbox, FLAG)
+        # How many update rows Apply will actually write.  Sits with the chips
+        # because it is another read-out of the same model.
+        self._sel_lbl = tk.Label(chipbox, text="", bg=COL["card_bg"],
+                                 fg=COL["muted"], font=F["help"])
+        self._sel_lbl.pack(side="left", padx=(4, 0))
         self._reset_chips()
 
         # A permanent slot whose single child is either the queue or, while the
@@ -2636,6 +2670,7 @@ class VoucherSyncApp(tk.Tk):
                          COL["skip_bg"], COL["skip_fg"])
         self._style_chip(self._chip_flag, 0, "flag",
                          COL["flag_bg"], COL["flag_fg"])
+        self._sel_lbl.configure(text="")
         self._refresh_chip_styles()
 
     def _build_tree(self, parent):
@@ -2654,6 +2689,7 @@ class VoucherSyncApp(tk.Tk):
                                   selectmode="browse", style="Queue.Treeview",
                                   height=16)
         headings = {
+            "sel":      CHECK_ON,
             "obs_id":   "OBS ID",
             "taxon":    "TAXON",
             "uploaded": "UPLOADED",
@@ -2663,15 +2699,20 @@ class VoucherSyncApp(tk.Tk):
             "reason":   "REASON",
         }
         widths = {
+            "sel": 34,
             "obs_id": 92, "taxon": 280, "uploaded": 90,
             "detected": 108, "current": 108,
             "action": 84, "reason": 150,
         }
         for col in cols:
-            self._tree.heading(
-                col, text=headings[col],
-                command=lambda c=col: self._sort_tree(c))
-            self._tree.column(col, width=widths[col], minwidth=50,
+            # Sorting by checkbox is useless; the sel heading is worth more as
+            # the select-all/none affordance.
+            cmd = (self._toggle_all_selected if col == "sel"
+                   else (lambda c=col: self._sort_tree(c)))
+            self._tree.heading(col, text=headings[col], command=cmd)
+            self._tree.column(col, width=widths[col],
+                              minwidth=(34 if col == "sel" else 50),
+                              anchor=("center" if col == "sel" else "w"),
                               stretch=(col == "taxon"))
 
         for tag, bg in ROW_COLOR.items():
@@ -2690,11 +2731,16 @@ class VoucherSyncApp(tk.Tk):
         self._tree_empty = tk.Label(parent, bg=COL["card_bg"], fg=COL["muted"],
                                     font=F["help"], justify="center", pady=40)
 
+        # Bound here rather than once at start-up so they follow the tree when
+        # it is rebuilt in a pop-out window.
+        self._tree.bind("<Button-1>", self._on_tree_click)
+        self._tree.bind("<space>",    self._toggle_focused_row)
         self._tree.bind("<Double-1>", self._open_url)
         self._tree.bind("<Return>",   self._open_url)
         # Escape clears an active chip filter; bound on the tree so it works in
         # the pop-out window too.
         self._tree.bind("<Escape>", lambda _e: self._set_filter(None))
+        self._refresh_sel_heading()
 
     # ----- collapsible run log --------------------------------------------- #
     def _build_log(self, parent):
@@ -3166,8 +3212,17 @@ class VoucherSyncApp(tk.Tk):
 
     @staticmethod
     def _row_values(row):
-        """The row's cell values, in QUEUE_COLS order."""
+        """The row's cell values, in QUEUE_COLS order.
+
+        The checkbox lives here so every existing repaint path — _tree_insert,
+        _tree_refresh_row, _render_queue — draws it with no extra plumbing.
+        Only UPDATE rows are actionable, so the rest get an empty cell.
+        """
+        checkbox = ""
+        if row["action"] == UPDATE:
+            checkbox = CHECK_ON if row.get("selected", True) else CHECK_OFF
         return (
+            checkbox,
             row["observation_id"],
             row["taxon"],
             row["upload_date"],
@@ -3211,6 +3266,89 @@ class VoucherSyncApp(tk.Tk):
             values=self._row_values(row),
         )
 
+    def _tree_repaint_row(self, row):
+        """Redraw one row's cells in place, leaving its position and tag alone.
+
+        Narrower than _tree_refresh_row on purpose: toggling `selected` changes
+        neither the action counts nor the row's filter eligibility, so it must
+        not dirty the chips or drop the row out of a filtered view.
+        """
+        iid = str(row["observation_id"])
+        if self._tree.exists(iid):
+            self._tree.item(iid, values=self._row_values(row))
+
+    # ----- row selection ---------------------------------------------------- #
+    def _row_by_iid(self, iid):
+        """The model row behind a tree item id, or None."""
+        for r in self._queue_rows:
+            if str(r["observation_id"]) == iid:
+                return r
+        return None
+
+    def _selectable_visible(self):
+        """Visible rows that Apply could write — i.e. what select-all acts on."""
+        return [r for r in self._visible_rows() if r["action"] == UPDATE]
+
+    def _toggle_row(self, row):
+        if row is None or row["action"] != UPDATE:
+            return
+        row["selected"] = not row.get("selected", True)
+        self._tree_repaint_row(row)
+        self._refresh_sel_heading()
+        self._refresh_apply_state()
+        self._refresh_sel_count()
+
+    def _toggle_focused_row(self, _evt=None):
+        iid = self._tree.focus()
+        if iid:
+            self._toggle_row(self._row_by_iid(iid))
+        return "break"
+
+    def _on_tree_click(self, evt):
+        """Toggle a row when its checkbox cell is clicked.  Every other click
+        falls through to the Treeview's own selection handling."""
+        if self._tree.identify_region(evt.x, evt.y) == "heading":
+            return None
+        if self._tree.identify_column(evt.x) != "#1":
+            return None
+        iid = self._tree.identify_row(evt.y)
+        if not iid:
+            return None
+        self._toggle_row(self._row_by_iid(iid))
+        return "break"
+
+    def _toggle_all_selected(self):
+        """Select or deselect every visible update row.  Honours the active chip
+        filter, so 'select all' never reaches rows the user can't see."""
+        rows = self._selectable_visible()
+        if not rows:
+            return
+        target = not all(r.get("selected", True) for r in rows)
+        for r in rows:
+            r["selected"] = target
+            self._tree_repaint_row(r)
+        self._refresh_sel_heading()
+        self._refresh_apply_state()
+        self._refresh_sel_count()
+
+    def _refresh_sel_heading(self):
+        rows = self._selectable_visible()
+        on = bool(rows) and all(r.get("selected", True) for r in rows)
+        self._tree.heading("sel", text=CHECK_ON if on else CHECK_OFF)
+
+    def _refresh_sel_count(self):
+        """The 'N of M selected' read-out beside the chips.
+
+        Counted over _queue_rows so it ticks up live during a scan, matching the
+        chips (_rows is only populated once the run finishes).
+        """
+        updates = [r for r in self._queue_rows if r["action"] == UPDATE]
+        if not updates:
+            self._sel_lbl.configure(text="")
+            return
+        n = sum(1 for r in updates if r.get("selected", True))
+        self._sel_lbl.configure(text=f"· {n} of {len(updates)} selected")
+
     def _queue_add_row(self, row):
         """Take one streamed row into the model and, if it passes the filter,
         into the view.  Deliberately an append rather than a full re-render:
@@ -3244,6 +3382,9 @@ class VoucherSyncApp(tk.Tk):
         for i, row in enumerate(rows):
             self._tree_insert(row, i)
         self._set_queue_empty_state(len(rows))
+        # The heading reflects the *visible* rows, so it has to follow a filter
+        # or sort change.
+        self._refresh_sel_heading()
 
     def _set_queue_empty_state(self, n_visible):
         """Swap the tree for an explanatory label when there's nothing to show.
@@ -3273,17 +3414,36 @@ class VoucherSyncApp(tk.Tk):
         # rebuild and zebra striping is recomputed from the final positions.
         self._render_queue()
 
-    def _open_url(self, _=None):
+    def _open_url(self, evt=None):
+        # A double-click in the checkbox column is a toggle, not a request to
+        # open the observation.  <Return> fires here too and carries no useful
+        # x, hence the getattr guard.
+        x = getattr(evt, "x", None)
+        if x is not None and self._tree.identify_column(x) == "#1":
+            return "break"
         sel = self._tree.focus()
         if sel:
             webbrowser.open(f"{WEB}/observations/{sel}")
+        return None
+
+    def _selected_updates(self):
+        """The rows Apply would write: update rows the user has left checked."""
+        return [r for r in self._rows
+                if r["action"] == UPDATE and r.get("selected", True)]
+
+    def _refresh_apply_state(self):
+        """Keep the Apply button's count and enabled state on the model.
+
+        Counted over _rows, which is only assigned when a preview finishes, so
+        mid-scan the button correctly reads (0) — it is disabled then anyway.
+        """
+        n = len(self._selected_updates())
+        self._btn_apply.configure(text=f"Apply updates ({n})")
+        self._btn_apply.set_enabled(bool(n) and not self._is_busy)
 
     def _set_busy(self, busy):
-        if busy:
-            self._btn_apply.set_enabled(False)
-        else:
-            n_update = sum(1 for r in self._rows if r["action"] == UPDATE)
-            self._btn_apply.set_enabled(bool(n_update))
+        self._is_busy = busy
+        self._refresh_apply_state()
 
     def _set_preview_mode(self, mode):
         """Toggle the primary button between Preview run, Stop, and Stopping."""
@@ -3328,6 +3488,11 @@ class VoucherSyncApp(tk.Tk):
         # Last: _style_chip rewrites the chip colours, so the active-filter ring
         # has to be re-applied after it.
         self._refresh_chip_styles()
+        # Selection read-outs ride the same tick, so every caller of
+        # _update_summary keeps them in step for free.
+        self._refresh_sel_count()
+        self._refresh_sel_heading()
+        self._refresh_apply_state()
 
     # ----------------------------------------------------------------------- #
     # Queue polling                                                             #
@@ -3768,10 +3933,16 @@ class VoucherSyncApp(tk.Tk):
     # Apply                                                                    #
     # ----------------------------------------------------------------------- #
     def _start_apply(self):
-        to_apply = [r for r in self._rows if r["action"] == UPDATE]
+        to_apply = self._selected_updates()
         if not to_apply:
-            messagebox.showinfo("Nothing to apply",
-                                "No rows are marked for update.")
+            if any(r["action"] == UPDATE for r in self._rows):
+                messagebox.showinfo(
+                    "Nothing to apply",
+                    "Every update row is unchecked. Tick the rows you want to "
+                    "write, then apply again.")
+            else:
+                messagebox.showinfo("Nothing to apply",
+                                    "No rows are marked for update.")
             return
 
         ow_count  = sum(1 for r in to_apply if r["current_value"])
@@ -3874,7 +4045,7 @@ class VoucherSyncApp(tk.Tk):
         self._reset_chips()           # zeroes the counts and clears the filter
         self._render_queue()          # empties the view and shows the hint
         self._log_clear()
-        self._btn_apply.set_enabled(False)
+        self._refresh_apply_state()   # back to a disabled "Apply updates (0)"
         self._prog_bar.stop()
         self._prog_bar.configure(mode="determinate", maximum=100, value=0)
         self._status_lbl.configure(text="Ready", fg=COL["muted"])
