@@ -277,3 +277,7 @@ SmartScreen may warn on first run.
 - API requests are paced (rate-limited) to be a good iNaturalist API citizen.
 - This is personal tooling shared as-is; the defaults are tailored to one
   workflow but every field is configurable in the GUI.
+
+## License
+
+[MIT](LICENSE) © Bryce Thorson
