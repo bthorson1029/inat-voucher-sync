@@ -4,6 +4,17 @@ All notable changes to iNaturalist Voucher Sync are recorded here. Versions
 follow the `vMAJOR.MINOR.PATCH` tags on the repository; pushing a `v*` tag
 builds `VoucherSync.exe` and attaches it to the matching GitHub Release.
 
+## [1.4.1] - 2026-08-23
+
+### Added
+- The project now carries an explicit **MIT license** (`LICENSE`), and a
+  `CITATION.cff` so GitHub shows a **Cite this repository** box and archived
+  releases get proper author and title metadata.
+
+### Changed
+- The release workflow moved off the deprecated Node 20 runner actions. No
+  change to the built executable.
+
 ## [1.4.0] - 2026-07-28
 
 ### Added

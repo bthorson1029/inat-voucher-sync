@@ -67,7 +67,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # App version — the single source of truth.  Keep in step with the release tag
 # (see CHANGELOG.md); it's also sent in the API User-Agent below.
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 API        = "https://api.inaturalist.org/v1"
 WEB        = "https://www.inaturalist.org"
