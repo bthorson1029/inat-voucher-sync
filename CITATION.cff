@@ -10,6 +10,7 @@ type: software
 authors:
   - family-names: Thorson
     given-names: Bryce
+    orcid: "https://orcid.org/0009-0001-8610-7532"
 version: 1.4.1
 date-released: "2026-08-23"
 license: MIT
