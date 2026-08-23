@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "iNaturalist Voucher Sync"
+abstract: >-
+  A self-contained desktop GUI that reads physical voucher IDs from
+  iNaturalist observation photos — QR codes, 1D barcodes, or printed
+  text via OCR — and writes them into a custom observation field,
+  removing the need to transcribe voucher numbers by hand.
+type: software
+authors:
+  - family-names: Thorson
+    given-names: Bryce
+version: 1.4.1
+date-released: "2026-08-23"
+license: MIT
+repository-code: "https://github.com/bthorson1029/inat-voucher-sync"
+url: "https://github.com/bthorson1029/inat-voucher-sync"
+keywords:
+  - iNaturalist
+  - biodiversity
+  - natural history collections
+  - voucher specimens
+  - barcode
+  - OCR
